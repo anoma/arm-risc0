@@ -2,8 +2,8 @@
 //!
 //! The delta proof is a recoverable ECDSA signature. The delta message is the
 //! concatenation of the action-tree roots in transaction order. The signed
-//! hash is the Keccak-256 hash of the Keccak-256 hash of the delta message,
-//! followed by the x and y coordinates of the sum of the action deltas.
+//! hash is the Keccak-256 hash of the delta message, followed by the x and y
+//! coordinates of the sum of the action deltas.
 //! The verifier compares the recovered key with that sum.
 //! On Solana, it uses the `hashv` and `secp256k1_recover` syscalls and
 //! `solana-secp256k1` (>= 0.2.1 for its ecadd modular-subtraction fix)
@@ -50,12 +50,14 @@ pub fn compute_delta_msg_hash(roots: &[[u8; 32]]) -> [u8; 32] {
     hashv(&refs).to_bytes()
 }
 
-/// Compute the hash that the delta proof signs: Keccak-256 of the delta
-/// message hash, followed by the x and y coordinates of the verifying key.
-/// The hash holds the verifying key, so that it fixes the key that the
+/// Compute the hash that the delta proof signs: Keccak-256 of the
+/// action-tree roots, followed by the x and y coordinates of the verifying
+/// key. The hash holds the verifying key, so that it fixes the key that the
 /// signature is verified against.
-pub fn compute_signed_hash(delta_msg_hash: &[u8; 32], verifying_key: &[u8; 64]) -> [u8; 32] {
-    hashv(&[delta_msg_hash, verifying_key]).to_bytes()
+pub fn compute_signed_hash(roots: &[[u8; 32]], verifying_key: &[u8; 64]) -> [u8; 32] {
+    let mut refs: Vec<&[u8]> = roots.iter().map(|r| r.as_slice()).collect();
+    refs.push(verifying_key.as_slice());
+    hashv(&refs).to_bytes()
 }
 
 /// Parse an action's delta coordinates and return them as an UncompressedPoint.
@@ -152,9 +154,8 @@ pub fn verify_delta_proof_with_instance(
         None => return Err(SolanaArmError::DeltaProofVerificationFailed),
     };
 
-    // Signed hash: keccak over the delta message hash and the accumulated delta.
-    let msg_hash = compute_delta_msg_hash(&collect_roots(instance));
-    let signed_hash = compute_signed_hash(&msg_hash, &expected_pubkey);
+    // Signed hash: keccak over the action-tree roots and the accumulated delta.
+    let signed_hash = compute_signed_hash(&collect_roots(instance), &expected_pubkey);
 
     // Recover the public key from the signature.
     let recovered_pubkey = secp256k1_recover(&signed_hash, proof.recovery_id, &proof.signature)
@@ -209,15 +210,12 @@ mod tests {
         }
     }
 
-    /// The hash that a signer signs: the delta message hash and the signer's
+    /// The hash that a signer signs: the action-tree roots and the signer's
     /// own public key, which is the delta of a balanced transaction.
     fn signed_hash_of_signer(instance: &AggregationInstance, signing_key: &SigningKey) -> [u8; 32] {
         let encoded = signing_key.verifying_key().to_encoded_point(false);
         let public_key: [u8; 64] = encoded.as_bytes()[1..].try_into().unwrap();
-        compute_signed_hash(
-            &compute_delta_msg_hash(&collect_roots(instance)),
-            &public_key,
-        )
+        compute_signed_hash(&collect_roots(instance), &public_key)
     }
 
     /// Build an aggregated transaction whose single action's delta point is
@@ -294,12 +292,18 @@ mod tests {
         );
     }
 
-    #[test]
-    fn delta_hash_matches_protocol_keccak_golden() {
-        let roots: [[u8; 32]; 4] = std::array::from_fn(|index| {
+    /// Four action-tree roots for the golden tests: SHA-256 of
+    /// `golden-delta` followed by the index as a little-endian `u64`.
+    fn golden_roots() -> [[u8; 32]; 4] {
+        std::array::from_fn(|index| {
             let index = (index as u64).to_le_bytes();
             solana_sha256_hasher::hashv(&[b"golden-delta", &index]).to_bytes()
-        });
+        })
+    }
+
+    #[test]
+    fn delta_hash_matches_protocol_keccak_golden() {
+        let roots = golden_roots();
 
         let expected = [
             0xf4, 0x3d, 0x99, 0xe0, 0x17, 0x75, 0x19, 0x96, 0x15, 0x91, 0x11, 0x4d, 0x45, 0x39,
@@ -309,29 +313,25 @@ mod tests {
         assert_eq!(compute_delta_msg_hash(&roots), expected);
     }
 
-    /// The signed hash of the golden delta message hash and the generator as
-    /// the verifying key, checked against an independent Keccak-256.
+    /// The signed hash of the golden roots and the generator as the verifying
+    /// key, checked against an independent Keccak-256.
     #[test]
     fn signed_hash_matches_protocol_keccak_golden() {
-        let delta_msg_hash = [
-            0xf4, 0x3d, 0x99, 0xe0, 0x17, 0x75, 0x19, 0x96, 0x15, 0x91, 0x11, 0x4d, 0x45, 0x39,
-            0xfd, 0xe6, 0x04, 0xed, 0xea, 0x5d, 0xce, 0xfc, 0xbd, 0xad, 0xf2, 0x77, 0x92, 0x0a,
-            0xde, 0xaf, 0x8b, 0x39,
-        ];
         let generator = g().to_affine().to_encoded_point(false);
         let verifying_key: [u8; 64] = generator.as_bytes()[1..].try_into().unwrap();
 
-        // Keccak-256 of delta_msg_hash || x(G) || y(G).
+        // Keccak-256 of root0 || root1 || root2 || root3 || x(G) || y(G).
         let expected = [
-            0x7b, 0xa9, 0x89, 0x18, 0x8d, 0xa0, 0x15, 0x73, 0x1d, 0xea, 0xe8, 0x6e, 0xc7, 0x0d,
-            0x66, 0x27, 0xb4, 0xb3, 0xd0, 0xb5, 0x1e, 0x5d, 0x78, 0x57, 0x6a, 0x36, 0xcd, 0x1e,
-            0x9c, 0x82, 0xbf, 0x4b,
+            0x32, 0xd9, 0x5c, 0x0d, 0x15, 0x64, 0x47, 0xc2, 0xb0, 0xcf, 0x0b, 0x70, 0x18, 0x3f,
+            0x75, 0x30, 0xca, 0xa9, 0xa7, 0xf3, 0xb7, 0x8b, 0x77, 0x36, 0xef, 0x92, 0xda, 0x32,
+            0xba, 0x78, 0xed, 0x7e,
         ];
         assert_eq!(
-            compute_signed_hash(&delta_msg_hash, &verifying_key),
+            compute_signed_hash(&golden_roots(), &verifying_key),
             expected
         );
     }
+
     /// The delta message does not hold the action deltas, so only the signed
     /// hash ties the signature to their sum.
     #[test]

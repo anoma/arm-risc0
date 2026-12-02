@@ -18,7 +18,7 @@ Delta proof verification accepts and rejects exactly the transactions `anoma-rm-
 ### Core Modules
 
 - **`journal`**: `require_aggregation` returns the aggregation instance of an aggregated transaction; `aggregation_journal_digest` computes the sha256 digest of its journal
-- **`delta`**: `verify_delta_proof` and its steps: delta message hash, delta point accumulation and signature recovery
+- **`delta`**: `verify_delta_proof` and its steps: delta point accumulation, signed hash and signature recovery
 - **`error`**: `SolanaArmError`, the errors of on-chain verification
 
 ## Usage

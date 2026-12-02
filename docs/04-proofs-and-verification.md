@@ -6,7 +6,7 @@ This document specifies the delta proof, the aggregation proof and its journal, 
 
 The delta of a compliance unit is the sum of `kind base × (consumed quantity − created quantity)` over its resources, plus `rcv × G`, where `rcv` is a random scalar of the unit and `G` is the generator of the curve.
 
-The **delta message** is the concatenation of the action tree roots of the transaction, 32 bytes for each action. The **signed hash** is the Keccak-256 hash of 96 bytes: the Keccak-256 hash of the delta message, followed by the x and y coordinates of the transaction delta, the sum of the deltas of all actions. Encode each coordinate as an unsigned big-endian integer of 32 bytes.
+The **delta message** is the concatenation of the action tree roots of the transaction, 32 bytes for each action. The **signed hash** is the Keccak-256 hash of the delta message, followed by the x and y coordinates of the transaction delta, the sum of the deltas of all actions. Encode each coordinate as an unsigned big-endian integer of 32 bytes.
 
 The delta proof is a recoverable ECDSA signature over the signed hash, with the sum of the `rcv` values as the signing key. A signer of a balanced transaction gets the transaction delta as the public key of this signing key. In an out-of-circuit check, the verifier recovers the public key and compares it with the sum of the deltas of all actions. The signed hash holds the transaction delta, so a signer cannot choose a delta after the signature. A valid signature shows that the kind base parts of the deltas cancel, if nobody knows a linear relation between `G` and the different kind bases ([`03-kind-tree.md`](./03-kind-tree.md)).
 
