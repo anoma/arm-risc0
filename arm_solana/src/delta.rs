@@ -1,15 +1,13 @@
 //! Delta proof verification for Solana on-chain programs.
 //!
-//! The delta proof scheme is single and chain-agnostic — an ECDSA signature
-//! over the keccak hash of the concatenated action-tree roots, verified by
-//! key recovery against the sum of the per-action delta points. This module
-//! implements the verifier with the Solana runtime's native primitives —
-//! the keccak (`hashv`) and `secp256k1_recover` syscalls, plus
-//! `solana-secp256k1` (>= 0.2.1 for its ecadd modular-subtraction fix) for
-//! the one operation no syscall provides, point addition — because k256's
-//! curve arithmetic exceeds the SBF stack-frame limits at runtime. Same
-//! math, different engine; the k256 cross-check tests prove the two
-//! implementations agree.
+//! The delta proof is a recoverable ECDSA signature over the Keccak-256
+//! hash of the delta message. In transaction order, each action contributes
+//! its action-tree root followed by its delta point's x and y coordinates.
+//! The verifier compares the recovered key with the sum of the action deltas.
+//! On Solana, it uses the `hashv` and `secp256k1_recover` syscalls and
+//! `solana-secp256k1` (>= 0.2.1 for its ecadd modular-subtraction fix)
+//! for point addition. k256's curve arithmetic exceeds the SBF stack-frame
+//! limits at runtime. The k256 cross-check tests compare the two engines.
 
 use arm_core::aggregation_instance::{ActionAggregated, AggregationInstance};
 use arm_core::delta_proof::DeltaProof;
@@ -53,8 +51,7 @@ pub fn collect_delta_msg_chunks(instance: &AggregationInstance) -> Vec<[u8; 32]>
 }
 
 /// Compute the delta message hash = Keccak-256(concatenated chunks) using the
-/// Solana syscall. Pass the output of [`collect_delta_msg_chunks`] for a full
-/// transaction message, or bare root chunks for unit testing the hash primitive.
+/// Solana syscall. Use [`collect_delta_msg_chunks`] to build the chunks.
 pub fn compute_delta_msg_hash(chunks: &[[u8; 32]]) -> [u8; 32] {
     let refs: Vec<&[u8]> = chunks.iter().map(|r| r.as_slice()).collect();
     hashv(&refs).to_bytes()
@@ -290,17 +287,49 @@ mod tests {
 
     #[test]
     fn delta_hash_matches_protocol_keccak_golden() {
-        let roots: [[u8; 32]; 4] = std::array::from_fn(|index| {
-            let index = (index as u64).to_le_bytes();
-            solana_sha256_hasher::hashv(&[b"golden-delta", &index]).to_bytes()
-        });
-        let expected = [
-            0xf4, 0x3d, 0x99, 0xe0, 0x17, 0x75, 0x19, 0x96, 0x15, 0x91, 0x11, 0x4d, 0x45, 0x39,
-            0xfd, 0xe6, 0x04, 0xed, 0xea, 0x5d, 0xce, 0xfc, 0xbd, 0xad, 0xf2, 0x77, 0x92, 0x0a,
-            0xde, 0xaf, 0x8b, 0x39,
-        ];
+        let actions = [g(), g() + g()]
+            .into_iter()
+            .enumerate()
+            .map(|(index, point)| {
+                let root = std::array::from_fn(|byte| (32 * index + byte) as u8);
+                let (x, y) = point_words(&point);
+                action_with_delta(Digest::from_bytes(root), x, y)
+            })
+            .collect();
+        let instance = instance_with_actions(actions);
 
-        assert_eq!(compute_delta_msg_hash(&roots), expected);
+        // OpenSSL Keccak-256 of root0 || x(G) || y(G) || root1 || x(2G) || y(2G).
+        let expected = [
+            0x8e, 0x39, 0x37, 0x2d, 0xaa, 0x94, 0x4c, 0xc6, 0xc1, 0x23, 0xb6, 0x68, 0xfb, 0x10,
+            0xd3, 0xf6, 0x73, 0xcb, 0x63, 0x90, 0x84, 0xa3, 0xdc, 0x1e, 0xcd, 0x9c, 0xa5, 0xf9,
+            0x10, 0x2c, 0xa4, 0x76,
+        ];
+        assert_eq!(hashv(&[&instance.delta_msg()]).to_bytes(), expected);
+        assert_eq!(
+            compute_delta_msg_hash(&collect_delta_msg_chunks(&instance)),
+            expected
+        );
+    }
+
+    #[test]
+    fn swapped_action_deltas_are_rejected_with_the_same_sum() {
+        let [a, b] = [3u64, 5].map(k256::Scalar::from);
+        let mut tx = exec_case_transaction(&[a, b], a + b, false);
+        verify_delta_proof(&tx).unwrap();
+
+        let instance = &mut tx.aggregation.as_mut().unwrap().instance;
+        let original_sum = accumulate_deltas(instance).unwrap().unwrap().0;
+        let [first, second] = instance.actions.as_mut_slice() else {
+            unreachable!("fixture has two actions");
+        };
+        std::mem::swap(&mut first.delta_x, &mut second.delta_x);
+        std::mem::swap(&mut first.delta_y, &mut second.delta_y);
+
+        assert_eq!(
+            accumulate_deltas(instance).unwrap().unwrap().0,
+            original_sum
+        );
+        assert_eq!(verify_delta_proof(&tx), Err(SolanaArmError::DeltaMismatch));
     }
 
     /// The syscall path and the host engine must agree end-to-end: a proof

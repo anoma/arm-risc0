@@ -193,8 +193,8 @@ pub fn nf_duplication_check(tx: &Transaction) -> Result<(), ArmError> {
     }
 }
 
-/// Constructs the delta message as the concatenation of each action's
-/// action tree root (32 bytes each).
+/// Constructs the delta message in action order. Each action contributes its
+/// 32-byte action tree root followed by the 32-byte x and y delta coordinates.
 ///
 /// When `aggregation` is present it is authoritative; see
 /// [`nf_duplication_check`].
