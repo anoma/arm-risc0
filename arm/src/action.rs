@@ -94,15 +94,11 @@ pub fn delta(action: &Action) -> Result<ProjectivePoint, ArmError> {
     crate::compliance_unit::delta(&action.compliance_unit)
 }
 
-/// Returns this action's contribution to the delta message: its action tree root
-/// followed by the compliance unit's delta x and y coordinates (32 bytes each).
+/// Returns this action's contribution to the delta message: its action tree root.
 pub fn get_delta_msg(action: &Action) -> Result<Vec<u8>, ArmError> {
     let instance = crate::compliance_unit::get_instance(&action.compliance_unit)
         .map_err(|_| ArmError::InvalidComplianceInstance)?;
     let tags: Vec<Digest> = instance.tags().collect();
     let root = ActionTree::new(tags).root()?;
-    let mut msg = root.as_bytes().to_vec();
-    msg.extend_from_slice(arm_core::utils::words_to_bytes(&instance.delta_x));
-    msg.extend_from_slice(arm_core::utils::words_to_bytes(&instance.delta_y));
-    Ok(msg)
+    Ok(root.as_bytes().to_vec())
 }

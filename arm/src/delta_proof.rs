@@ -44,14 +44,31 @@ fn signing_key(witness: &DeltaWitness) -> Result<SigningKey, ArmError> {
     SigningKey::from_slice(witness.as_bytes()).map_err(|_| ArmError::InvalidSigningKey)
 }
 
-/// Generates a delta proof by signing the given message with the provided witness.
-pub fn prove(message: &[u8], witness: &DeltaWitness) -> Result<DeltaProof, ArmError> {
-    // Hash the message using Keccak256
-    let mut digest = Keccak256::new();
-    digest.update(message);
+/// The digest that the delta proof signs: the Keccak-256 hash of the message,
+/// followed by the x and y coordinates of the verifying key (32 bytes each,
+/// big-endian), hashed with Keccak-256. The digest holds the verifying key, so
+/// that it fixes the key that the signature is verified against.
+fn message_digest(message: &[u8], verifying_key: &VerifyingKey) -> Result<Keccak256, ArmError> {
+    let point = verifying_key.to_encoded_point(false);
+    let x = point.x().ok_or(ArmError::InvalidPublicKey)?;
+    let y = point.y().ok_or(ArmError::InvalidPublicKey)?;
 
-    // Sign the hashed message using RFC6979
-    let (signature, recid) = signing_key(witness)?
+    let mut digest = Keccak256::new();
+    digest.update(Keccak256::digest(message));
+    digest.update(x);
+    digest.update(y);
+    Ok(digest)
+}
+
+/// Generates a delta proof by signing the given message with the provided witness.
+/// The verifying key in the signed digest is the public key of the witness,
+/// which is the transaction delta of a balanced transaction.
+pub fn prove(message: &[u8], witness: &DeltaWitness) -> Result<DeltaProof, ArmError> {
+    let signing_key = signing_key(witness)?;
+    let digest = message_digest(message, signing_key.verifying_key())?;
+
+    // Sign the digest using RFC6979
+    let (signature, recid) = signing_key
         .sign_digest_recoverable(digest)
         .map_err(|_| ArmError::DeltaProofGenerationFailed)?;
 
@@ -76,9 +93,7 @@ pub fn verify(proof: &DeltaProof, instance: &DeltaInstance) -> Result<(), ArmErr
         Signature::from_bytes((&proof.signature).into()).map_err(|_| ArmError::InvalidSignature)?;
     let recid = RecoveryId::from_byte(proof.recovery_id).ok_or(ArmError::InvalidDeltaProof)?;
 
-    // Hash the message using Keccak256
-    let mut digest = Keccak256::new();
-    digest.update(&instance.message);
+    let digest = message_digest(&instance.message, &instance.verifying_key)?;
 
     // Verify the signature
     let vk = VerifyingKey::recover_from_digest(digest, &signature, recid)
@@ -155,6 +170,96 @@ mod tests {
         };
 
         verify(&proof, &instance).unwrap();
+    }
+
+    /// A signature over the hash of the message alone must not verify: the
+    /// signed digest also holds the verifying key.
+    #[test]
+    fn verify_rejects_a_signature_over_the_message_hash_alone() {
+        let witness = random_witness();
+        let signing_key = signing_key(&witness).unwrap();
+        let message = b"Hello, world!".to_vec();
+
+        let mut digest = Keccak256::new();
+        digest.update(&message);
+        let (signature, recid) = signing_key.sign_digest_recoverable(digest).unwrap();
+        let proof = DeltaProof {
+            signature: signature.to_bytes().into(),
+            recovery_id: recid.to_byte(),
+        };
+        let instance = DeltaInstance {
+            verifying_key: *signing_key.verifying_key(),
+            message,
+        };
+
+        assert_eq!(
+            verify(&proof, &instance),
+            Err(ArmError::DeltaProofVerificationFailed)
+        );
+    }
+
+    /// The signer knows no discrete log of the delta. It picks the signature
+    /// first and then the randomness that makes the signature recover to the
+    /// delta. This gives a valid proof only for a digest that is fixed before
+    /// the randomness, so not for the signed digest, which holds the delta.
+    #[test]
+    fn verify_rejects_a_delta_fitted_to_a_signature() {
+        use k256::elliptic_curve::ops::Reduce;
+        use k256::elliptic_curve::point::AffineCoordinates;
+        use k256::elliptic_curve::Field;
+        use k256::{FieldBytes, U256};
+
+        let message = b"Hello, world!".to_vec();
+        let generator = ProjectivePoint::GENERATOR;
+
+        // The imbalance V. The signer uses it only as a point.
+        let imbalance = generator * Scalar::random(&mut OsRng);
+        let delta_of = |randomness: Scalar| {
+            let delta = imbalance + generator * randomness;
+            VerifyingKey::from(&PublicKey::from_affine(delta.to_affine()).unwrap())
+        };
+
+        // The digest must be fixed before the randomness, so it holds the delta without it.
+        let fitted_digest = message_digest(&message, &delta_of(Scalar::ZERO)).unwrap();
+        let fitted_hash: FieldBytes = fitted_digest.clone().finalize();
+        let e = <Scalar as Reduce<U256>>::reduce_bytes(&fitted_hash);
+
+        // The signature point R = a * V + b * G, and s = r / a.
+        let a = Scalar::random(&mut OsRng);
+        let b = Scalar::random(&mut OsRng);
+        let signature_point = (imbalance * a + generator * b).to_affine();
+        let r = <Scalar as Reduce<U256>>::reduce_bytes(&signature_point.x());
+        let s = r * a.invert().unwrap();
+        let y_is_odd: bool = signature_point.y_is_odd().into();
+
+        // The randomness b / a - e / r makes the signature recover to V + randomness * G.
+        let randomness = b * a.invert().unwrap() - e * r.invert().unwrap();
+        let unbalanced_delta = delta_of(randomness);
+
+        let signature = Signature::from_scalars(r, s).unwrap();
+        let (signature, recid) = match signature.normalize_s() {
+            Some(normalized) => (normalized, RecoveryId::new(!y_is_odd, false)),
+            None => (signature, RecoveryId::new(y_is_odd, false)),
+        };
+        assert_eq!(
+            VerifyingKey::recover_from_digest(fitted_digest, &signature, recid).unwrap(),
+            unbalanced_delta,
+            "the signature over the fitted digest must recover to the unbalanced delta"
+        );
+
+        let proof = DeltaProof {
+            signature: signature.to_bytes().into(),
+            recovery_id: recid.to_byte(),
+        };
+        let instance = DeltaInstance {
+            verifying_key: unbalanced_delta,
+            message,
+        };
+
+        assert_eq!(
+            verify(&proof, &instance),
+            Err(ArmError::DeltaProofVerificationFailed)
+        );
     }
 
     /// DeltaProof: serialize then deserialize via bincode must round-trip.

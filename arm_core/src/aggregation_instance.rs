@@ -165,18 +165,12 @@ impl AggregationInstance {
     }
 
     /// The delta message of the aggregated transaction: the concatenation of
-    /// each action's action-tree root (32 bytes) followed by its delta x and y
-    /// coordinates (32 bytes each). Verifier engines hash this (keccak) before
-    /// signature recovery.
-    ///
-    /// Including the per-action delta coordinates binds the signed message to
-    /// the delta point, preventing existential forgery via adaptive rcv choice.
+    /// each action's action-tree root (32 bytes each). Verifier engines hash
+    /// this (keccak) before signature recovery.
     pub fn delta_msg(&self) -> Vec<u8> {
-        let mut msg = Vec::with_capacity(self.actions.len() * (DIGEST_BYTES + 64));
+        let mut msg = Vec::with_capacity(self.actions.len() * DIGEST_BYTES);
         for a in &self.actions {
             msg.extend_from_slice(a.action_tree_root.as_bytes());
-            msg.extend_from_slice(crate::utils::words_to_bytes(&a.delta_x));
-            msg.extend_from_slice(crate::utils::words_to_bytes(&a.delta_y));
         }
         msg
     }
