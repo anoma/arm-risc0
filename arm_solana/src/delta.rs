@@ -28,26 +28,35 @@ const SCALAR_TWO: [u8; 32] = {
     b
 };
 
-/// Collect the action-tree roots of the aggregation instance as 32-byte
-/// arrays, in action order.
+/// Collect the delta-message chunks for each action in the aggregation instance.
 ///
-/// This produces the same byte sequence as
-/// [`AggregationInstance::delta_msg`], but as separate 32-byte chunks
-/// suitable for Solana's `hashv` syscall: `hashv` concatenates its inputs
-/// before hashing, so `hashv(collect_roots(instance))` equals
+/// Each action contributes three 32-byte chunks: its action-tree root, its
+/// delta x coordinate, and its delta y coordinate. The concatenation of these
+/// chunks equals `AggregationInstance::delta_msg()`, so
+/// `compute_delta_msg_hash(&collect_delta_msg_chunks(instance))` equals
 /// `Keccak-256(instance.delta_msg())`.
-pub fn collect_roots(instance: &AggregationInstance) -> Vec<[u8; 32]> {
+pub fn collect_delta_msg_chunks(instance: &AggregationInstance) -> Vec<[u8; 32]> {
     instance
         .actions
         .iter()
-        .map(|action| action.action_tree_root.into())
+        .flat_map(|action| {
+            let root: [u8; 32] = action.action_tree_root.into();
+            let dx: [u8; 32] = words_to_bytes(&action.delta_x)
+                .try_into()
+                .expect("delta_x is 8 words = 32 bytes");
+            let dy: [u8; 32] = words_to_bytes(&action.delta_y)
+                .try_into()
+                .expect("delta_y is 8 words = 32 bytes");
+            [root, dx, dy]
+        })
         .collect()
 }
 
-/// Compute the delta message hash = Keccak-256(concatenated roots) using the
-/// Solana syscall.
-pub fn compute_delta_msg_hash(roots: &[[u8; 32]]) -> [u8; 32] {
-    let refs: Vec<&[u8]> = roots.iter().map(|r| r.as_slice()).collect();
+/// Compute the delta message hash = Keccak-256(concatenated chunks) using the
+/// Solana syscall. Pass the output of [`collect_delta_msg_chunks`] for a full
+/// transaction message, or bare root chunks for unit testing the hash primitive.
+pub fn compute_delta_msg_hash(chunks: &[[u8; 32]]) -> [u8; 32] {
+    let refs: Vec<&[u8]> = chunks.iter().map(|r| r.as_slice()).collect();
     hashv(&refs).to_bytes()
 }
 
@@ -137,9 +146,9 @@ pub fn verify_delta_proof_with_instance(
         .check_low_s()
         .map_err(|_| SolanaArmError::InvalidDeltaProof)?;
 
-    // Delta message: keccak over the action-tree roots.
-    let roots = collect_roots(instance);
-    let msg_hash = compute_delta_msg_hash(&roots);
+    // Delta message: keccak over the action-tree roots and per-action delta coordinates.
+    let chunks = collect_delta_msg_chunks(instance);
+    let msg_hash = compute_delta_msg_hash(&chunks);
 
     // Accumulate the per-action delta points.
     let accumulated = accumulate_deltas(instance)?;
@@ -214,7 +223,7 @@ mod tests {
         let instance = instance_with_actions(vec![action_with_delta(root, delta_x, delta_y)]);
 
         // Compute the message hash the same way verify_delta_proof does.
-        let msg_hash = compute_delta_msg_hash(&collect_roots(&instance));
+        let msg_hash = compute_delta_msg_hash(&collect_delta_msg_chunks(&instance));
 
         // Sign with k256 (RFC6979; low-s by construction).
         let (sig, recid) = signing_key.sign_prehash_recoverable(&msg_hash).unwrap();
@@ -450,7 +459,9 @@ mod tests {
         let instance = instance_with_actions(actions);
         let key = SigningKey::from_bytes(&signer.to_repr()).unwrap();
         let (sig, recid) = key
-            .sign_prehash_recoverable(&compute_delta_msg_hash(&collect_roots(&instance)))
+            .sign_prehash_recoverable(&compute_delta_msg_hash(&collect_delta_msg_chunks(
+                &instance,
+            )))
             .unwrap();
         let mut proof = [0u8; 65];
         proof[..64].copy_from_slice(&sig.to_bytes());
