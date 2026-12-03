@@ -44,10 +44,10 @@ fn signing_key(witness: &DeltaWitness) -> Result<SigningKey, ArmError> {
     SigningKey::from_slice(witness.as_bytes()).map_err(|_| ArmError::InvalidSigningKey)
 }
 
-/// The digest that the delta proof signs: the Keccak-256 hash of the message,
-/// followed by the x and y coordinates of the verifying key (32 bytes each,
-/// big-endian). The digest holds the verifying key, so that it fixes the key
-/// that the signature is verified against.
+/// The digest that the delta proof signs: the Keccak-256 hash of one byte
+/// string, the message, then the x and the y coordinate of the verifying key
+/// (32 bytes each, big-endian). The digest holds the verifying key, so that it
+/// fixes the key that the signature is verified against.
 fn message_digest(message: &[u8], verifying_key: &VerifyingKey) -> Result<Keccak256, ArmError> {
     let point = verifying_key.to_encoded_point(false);
     let x = point.x().ok_or(ArmError::InvalidPublicKey)?;
