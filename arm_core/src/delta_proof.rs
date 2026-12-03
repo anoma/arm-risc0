@@ -34,9 +34,9 @@ fn is_valid_scalar(bytes: &[u8; 32]) -> bool {
     *bytes != [0u8; 32] && *bytes < SECP256K1_ORDER
 }
 
-/// The delta proof: a recoverable ECDSA signature over the keccak hash of
-/// the delta message — 64 signature bytes (`r ‖ s`, big-endian) and a
-/// recovery id.
+/// The delta proof: a recoverable ECDSA signature over the Keccak-256 hash of
+/// the delta message and the x and the y coordinate of the transaction delta —
+/// 64 signature bytes (`r ‖ s`, big-endian) and a recovery id.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeltaProof {
     /// The signature bytes, `r ‖ s` big-endian. Both components are
