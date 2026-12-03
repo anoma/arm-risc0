@@ -283,6 +283,68 @@ mod tests {
         );
     }
 
+    /// The forgery needs a hash fixed before the randomness; the signed hash holds the delta.
+    #[test]
+    fn a_delta_fitted_to_a_signature_is_rejected() {
+        use k256::elliptic_curve::ops::Reduce;
+        use k256::elliptic_curve::point::AffineCoordinates;
+        use k256::elliptic_curve::Field;
+        use k256::{Scalar, U256};
+
+        let root = Digest::from_bytes([0x11; 32]);
+
+        // The imbalance V. The signer uses it only as a point.
+        let imbalance = g() * Scalar::random(&mut OsRng);
+        let instance_of = |randomness: Scalar| {
+            let (delta_x, delta_y) = point_words(&(imbalance + g() * randomness));
+            instance_with_actions(vec![action_with_delta(root, delta_x, delta_y)])
+        };
+        let delta_of =
+            |instance: &AggregationInstance| accumulate_deltas(instance).unwrap().unwrap().0;
+
+        // The forger fixes the hash before the randomness, so it hashes the delta of randomness 0.
+        let fitted_instance = instance_of(Scalar::ZERO);
+        let fitted_hash = compute_signed_hash(
+            &collect_roots(&fitted_instance),
+            &delta_of(&fitted_instance),
+        );
+        let e = <Scalar as Reduce<U256>>::reduce_bytes(&fitted_hash.into());
+
+        // The signature point R = a * V + b * G, and s = r / a.
+        let a = Scalar::random(&mut OsRng);
+        let b = Scalar::random(&mut OsRng);
+        let signature_point = (imbalance * a + g() * b).to_affine();
+        let r = <Scalar as Reduce<U256>>::reduce_bytes(&signature_point.x());
+        let s = r * a.invert().unwrap();
+        let y_is_odd: bool = signature_point.y_is_odd().into();
+
+        // The randomness b / a - e / r makes the signature recover to V + randomness * G.
+        let randomness = b * a.invert().unwrap() - e * r.invert().unwrap();
+        let unbalanced_instance = instance_of(randomness);
+
+        let signature = k256::ecdsa::Signature::from_scalars(r, s).unwrap();
+        let (signature, recovery_id) = match signature.normalize_s() {
+            Some(normalized) => (normalized, u8::from(!y_is_odd)),
+            None => (signature, u8::from(y_is_odd)),
+        };
+        let proof = DeltaProof {
+            signature: signature.to_bytes().into(),
+            recovery_id,
+        };
+        assert_eq!(
+            secp256k1_recover(&fitted_hash, proof.recovery_id, &proof.signature)
+                .unwrap()
+                .0,
+            delta_of(&unbalanced_instance),
+            "the signature over the fitted hash must recover to the unbalanced delta"
+        );
+
+        assert_eq!(
+            verify_delta_proof_with_instance(&proof, &unbalanced_instance),
+            Err(SolanaArmError::DeltaMismatch)
+        );
+    }
+
     /// The signed hash of four action-tree roots and the generator as the
     /// verifying key, checked against an independent Keccak-256.
     #[test]
