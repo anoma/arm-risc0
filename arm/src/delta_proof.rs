@@ -321,4 +321,71 @@ mod tests {
             assert!(!core_high);
         }
     }
+
+    #[test]
+    fn verify_matches_the_golden_digest() {
+        let roots = hex::decode(
+            "36c5bee0890fa34476676ebaf91a4ae8b197aeb2cb4a7f2a4e853ecaaf465ad2\
+             1e111c13128ed8f7e4fc01dd8e9a87b443717cb61a9f10d107196763822e6b73\
+             12c028999cf428aedb48d0835c95c3d7d2b93cbe03c9fb9d74a70249b9eafa8d\
+             ec828d21dbbda51be685b8d0753444a317af63a2de21c120e7a5f42320f86688",
+        )
+        .unwrap();
+        let golden: [u8; 32] =
+            hex::decode("32d95c0d156447c2b0cf0b70183f7530caa9a7f3b78b7736ef92da32ba78ed7e")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let mut one = [0u8; 32];
+        one[31] = 1;
+        let signing_key = SigningKey::from_slice(&one).unwrap();
+        let (signature, recovery_id) = signing_key.sign_prehash_recoverable(&golden).unwrap();
+        let proof = DeltaProof {
+            signature: signature.to_bytes().into(),
+            recovery_id: recovery_id.to_byte(),
+        };
+        let instance = DeltaInstance {
+            verifying_key: *signing_key.verifying_key(),
+            message: roots.clone(),
+        };
+        verify(&proof, &instance).unwrap();
+
+        let mut swapped = roots;
+        let (first, rest) = swapped.split_at_mut(32);
+        first.swap_with_slice(&mut rest[..32]);
+        let swapped_instance = DeltaInstance {
+            verifying_key: *signing_key.verifying_key(),
+            message: swapped,
+        };
+        assert!(verify(&proof, &swapped_instance).is_err());
+    }
+
+    #[test]
+    fn verify_rejects_high_s_with_flipped_recovery_id() {
+        use k256::elliptic_curve::PrimeField;
+
+        let witness = DeltaWitness::from_bytes(&[0x11; 32]).unwrap();
+        let message = [[0xaa; 32], [0xbb; 32]].concat();
+        let proof = prove(&message, &witness).unwrap();
+        let instance = DeltaInstance {
+            verifying_key: *signing_key(&witness).unwrap().verifying_key(),
+            message,
+        };
+        verify(&proof, &instance).unwrap();
+
+        let s = Option::<Scalar>::from(Scalar::from_repr(
+            <[u8; 32]>::try_from(&proof.signature[32..]).unwrap().into(),
+        ))
+        .unwrap();
+        let mut signature = proof.signature;
+        signature[32..].copy_from_slice(&(-s).to_bytes());
+        let flipped = DeltaProof {
+            signature,
+            recovery_id: 1 - proof.recovery_id,
+        };
+        assert_eq!(
+            verify(&flipped, &instance),
+            Err(ArmError::InvalidDeltaProof)
+        );
+    }
 }
