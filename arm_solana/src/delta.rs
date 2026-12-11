@@ -246,6 +246,18 @@ mod tests {
     }
 
     #[test]
+    fn a_proof_over_the_pre_fix_hash_is_rejected() {
+        let scalar = k256::Scalar::from(3u64);
+        let control = exec_case_transaction(&[scalar], scalar, false);
+        verify_delta_proof(&control).unwrap();
+        let legacy = with_pre_fix_hash_proof(control, scalar);
+        assert_eq!(
+            verify_delta_proof(&legacy),
+            Err(SolanaArmError::DeltaMismatch)
+        );
+    }
+
+    #[test]
     fn wrong_key_is_rejected() {
         let signing_key = SigningKey::random(&mut OsRng);
         let mut tx = make_signed_transaction(&signing_key);
@@ -543,6 +555,21 @@ mod tests {
         }
     }
 
+    fn with_pre_fix_hash_proof(mut tx: Transaction, signer: k256::Scalar) -> Transaction {
+        use k256::elliptic_curve::PrimeField;
+        let key = SigningKey::from_bytes(&signer.to_repr()).unwrap();
+        let roots = collect_roots(&tx.aggregation.as_ref().unwrap().instance);
+        let slices: Vec<&[u8]> = roots.iter().map(|r| r.as_slice()).collect();
+        let (sig, recid) = key
+            .sign_prehash_recoverable(&hashv(&slices).to_bytes())
+            .unwrap();
+        let mut bytes = [0u8; 65];
+        bytes[..64].copy_from_slice(&sig.to_bytes());
+        bytes[64] = recid.to_byte() + 27;
+        tx.delta_proof = Delta::Proof(DeltaProof::from_bytes(&bytes).unwrap());
+        tx
+    }
+
     /// The cases CI executes on the deployed SBF link-check programs
     /// (sbf_link_check/exec_cases.txt, read by sbf_link_check/exec_check.py):
     /// one line per case, `name expected instruction-data-hex`, where
@@ -551,7 +578,7 @@ mod tests {
     #[test]
     fn link_check_exec_cases_are_current() {
         let [a, b, c] = [3u64, 5, 7].map(k256::Scalar::from);
-        let cases: [(&str, Transaction, Result<(), SolanaArmError>); 7] = [
+        let cases: [(&str, Transaction, Result<(), SolanaArmError>); 8] = [
             ("one-action", exec_case_transaction(&[a], a, false), Ok(())),
             (
                 "three-distinct-actions",
@@ -577,6 +604,11 @@ mod tests {
                 "high-s",
                 exec_case_transaction(&[a], a, true),
                 Err(SolanaArmError::InvalidDeltaProof),
+            ),
+            (
+                "pre-fix-hash",
+                with_pre_fix_hash_proof(exec_case_transaction(&[a], a, false), a),
+                Err(SolanaArmError::DeltaMismatch),
             ),
             (
                 "identity",
