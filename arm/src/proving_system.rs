@@ -1,11 +1,11 @@
 //! Proving system interface for generating and verifying proofs.
 
 use crate::{error::ArmError, utils::words_to_bytes, Digest};
-use risc0_zkvm::{InnerReceipt, Receipt};
+use risc0_zkvm::{InnerReceipt, Receipt, VerifierContext};
 use serde::{de::DeserializeOwned, Serialize};
 
 #[cfg(feature = "prove")]
-use risc0_zkvm::{default_prover, ExecutorEnv, ProverOpts, VerifierContext};
+use risc0_zkvm::{default_prover, ExecutorEnv, ProverOpts};
 
 /// Types of proofs supported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,9 +47,25 @@ pub fn verify(verifying_key: &Digest, instance: &[u8], proof: &[u8]) -> Result<(
         bincode::deserialize(proof).map_err(|_| ArmError::InnerReceiptDeserializationFailed)?;
     let receipt = Receipt::new(inner, instance.to_vec());
 
-    receipt.verify(*verifying_key).map_err(|err| {
-        ArmError::ProofVerificationFailed(format!("Proof verification failed: {}", err))
-    })
+    receipt
+        .verify_with_context(&verifier_context(), *verifying_key)
+        .map_err(|err| {
+            ArmError::ProofVerificationFailed(format!("Proof verification failed: {}", err))
+        })
+}
+
+/// Builds the context that every receipt is verified with. It accepts the same
+/// real receipts as `VerifierContext::default()` and rejects fake receipts
+/// unless the `dev-mode` feature is enabled and `RISC0_DEV_MODE` is set.
+pub(crate) fn verifier_context() -> VerifierContext {
+    let context = VerifierContext::empty()
+        .with_suites(VerifierContext::default_hash_suites())
+        .with_segment_verifier_parameters(Default::default())
+        .with_succinct_verifier_parameters(Default::default())
+        .with_groth16_verifier_parameters(Default::default());
+    #[cfg(any(test, feature = "dev-mode"))]
+    let context = context.with_dev_mode(VerifierContext::default().dev_mode());
+    context
 }
 
 /// Serializes an instance into journal bytes (the inverse of `journal_to_instance`).

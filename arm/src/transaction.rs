@@ -493,9 +493,11 @@ pub fn verify_aggregation(tx: &Transaction, encoding: JournalEncoding) -> Result
 
     let receipt = Receipt::new(inner_receipt, journal_bytes);
 
-    receipt.verify(vk).map_err(|err| {
-        ArmError::ProofVerificationFailed(format!("Proof verification failed: {}", err))
-    })?;
+    receipt
+        .verify_with_context(&crate::proving_system::verifier_context(), vk)
+        .map_err(|err| {
+            ArmError::ProofVerificationFailed(format!("Proof verification failed: {}", err))
+        })?;
 
     Ok(())
 }
