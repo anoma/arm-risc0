@@ -1,104 +1,35 @@
-use anoma_rm_risc0::{
-    action_tree::ActionTree,
-    aggregation_instance::{ActionAggregated, AggregationInstance, AggregationResourceInstance},
-    aggregation_witness::AggregationWitness,
-    logic_instance::LogicInstance,
-    merkle_path::PADDING_LEAF,
-    resource::ComplianceResourceInstance,
-};
-use risc0_zkvm::{guest::env, serde::to_vec, Digest};
+use anoma_rm_risc0::aggregation_witness::{aggregation_instance, logic_claims, AggregationWitness};
+use risc0_zkvm::{guest::env, serde::to_vec};
 
 fn main() {
     let witness: AggregationWitness = env::read();
-    assert!(!witness.actions.is_empty(), "no actions provided");
+    let claims = logic_claims(&witness).expect("invalid aggregation witness");
 
-    let compliance_vk = witness.compliance_vk;
-    // The aggregated kind_tree_root is the shared root across all actions that
-    // committed a real kind tree (i.e. any root other than PADDING_LEAF). All
-    // such roots must be identical; actions that committed PADDING_LEAF (no kind
-    // tree used) are compatible with any root. If every action committed
-    // PADDING_LEAF, the aggregated root is also PADDING_LEAF.
-    let mut kind_tree_root: Option<Digest> = None;
-    let mut actions_out = Vec::with_capacity(witness.actions.len());
-
-    for aw in &witness.actions {
-        let ci = &aw.compliance_instance;
+    for (action, logic_instances) in witness.actions.iter().zip(&claims.logic_instances) {
+        let compliance_instance = &action.compliance_instance;
 
         // Serialize the typed compliance instance and verify the proof.
-        let ci_words = to_vec(ci).expect("failed to serialize ComplianceInstance");
-        env::verify(compliance_vk, &ci_words).expect("compliance proof verification failed");
-
-        // Actions that used a kind tree commit a non-PADDING_LEAF root; all
-        // such roots must agree. Actions that committed PADDING_LEAF are
-        // compatible with any root and do not constrain kind_tree_root.
-        if ci.kind_tree_root != PADDING_LEAF {
-            let ktr = *kind_tree_root.get_or_insert(ci.kind_tree_root);
-            assert_eq!(
-                ci.kind_tree_root, ktr,
-                "kind_tree_root mismatch across actions"
-            );
-        }
-
-        assert_eq!(
-            aw.app_data.len(),
-            ci.resource_instances.len(),
-            "resource app_data count mismatch"
-        );
-
-        // Recompute the action tree root from the compliance tags — never trusted from the prover.
-        let tags: Vec<Digest> = ci.tags().collect();
-        let action_tree_root = ActionTree::new(tags)
-            .root()
-            .expect("action tree root computation failed");
+        let ci_words = to_vec(compliance_instance).expect("failed to serialize ComplianceInstance");
+        env::verify(witness.compliance_vk, &ci_words)
+            .expect("compliance proof verification failed");
 
         // For each resource, construct the LogicInstance from context and the provided app_data,
         // serialize it, then verify the logic proof. Constraints A/B/C are enforced structurally:
         //   A – tag  comes from the compliance nullifier/commitment
         //   B – root comes from the in-circuit recomputed action_tree_root
         //   C – VK   comes from logic_ref in the compliance instance
-        let mut resources = Vec::with_capacity(ci.resource_instances.len());
-        for (r, app_data) in ci.resource_instances.iter().zip(&aw.app_data) {
-            let li = LogicInstance {
-                tag: r.tag(),
-                is_consumed: r.is_consumed(),
-                action_tree_root,
-                app_data: app_data.clone(),
-            };
-            let li_words = to_vec(&li).expect("failed to serialize LogicInstance");
-            env::verify(r.logic_ref(), &li_words).expect("logic proof verification failed");
-            resources.push(match r {
-                ComplianceResourceInstance::Consumed {
-                    commitment_tree_root,
-                    ..
-                } => AggregationResourceInstance::Consumed {
-                    nullifier: li.tag,
-                    logic_ref: r.logic_ref(),
-                    commitment_tree_root: *commitment_tree_root,
-                    app_data: li.app_data,
-                },
-                ComplianceResourceInstance::Created { .. } => {
-                    AggregationResourceInstance::Created {
-                        commitment: li.tag,
-                        logic_ref: r.logic_ref(),
-                        app_data: li.app_data,
-                    }
-                }
-            });
+        for (resource, logic_instance) in compliance_instance
+            .resource_instances
+            .iter()
+            .zip(logic_instances)
+        {
+            let li_words = to_vec(logic_instance).expect("failed to serialize LogicInstance");
+            env::verify(resource.logic_ref(), &li_words)
+                .expect("logic proof verification failed");
         }
-
-        actions_out.push(ActionAggregated {
-            resource_instances: resources,
-            delta_x: ci.delta_x,
-            delta_y: ci.delta_y,
-            action_tree_root,
-        });
     }
 
-    let instance = AggregationInstance {
-        compliance_vk,
-        kind_tree_root: kind_tree_root.unwrap_or(PADDING_LEAF),
-        actions: actions_out,
-    };
+    let instance = aggregation_instance(&witness, claims);
 
     #[cfg(feature = "abi_encoding")]
     {
