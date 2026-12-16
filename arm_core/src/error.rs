@@ -65,6 +65,8 @@ pub enum ArmError {
         action: usize,
         source: Box<ArmError>,
     },
+    #[error("the aggregation witness has no actions")]
+    NoActions,
     #[error("Delta proof verification failed")]
     DeltaProofVerificationFailed,
     #[error("Expected delta proof, but found witness")]
