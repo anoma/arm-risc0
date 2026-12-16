@@ -29,10 +29,7 @@ impl ActionTree {
     pub fn root(&self) -> Result<Digest, ArmError> {
         let mut cur_layer = self.padded_leaves()?;
         while cur_layer.len() > 1 {
-            cur_layer = cur_layer
-                .chunks(2)
-                .map(|pair| hash_two(&pair[0], &pair[1]))
-                .collect();
+            cur_layer = next_layer(&cur_layer);
         }
         Ok(cur_layer[0])
     }
@@ -47,10 +44,10 @@ impl ActionTree {
         }
 
         let mut cur_layer = self.padded_leaves()?;
-        let mut position = cur_layer
-            .iter()
-            .position(|v| v == cur_leaf)
-            .ok_or(ArmError::LeafNotInActionTree { leaf: *cur_leaf })?;
+        let mut position = match leaf_position(&cur_layer, cur_leaf) {
+            Some(position) => position,
+            None => return Err(ArmError::LeafNotInActionTree { leaf: *cur_leaf }),
+        };
         let mut merkle_path = Vec::new();
 
         while cur_layer.len() > 1 {
@@ -62,10 +59,7 @@ impl ActionTree {
             };
             merkle_path.push((cur_layer[sibling_position], is_sibling_left));
 
-            cur_layer = cur_layer
-                .chunks(2)
-                .map(|pair| hash_two(&pair[0], &pair[1]))
-                .collect();
+            cur_layer = next_layer(&cur_layer);
             position /= 2;
         }
 
@@ -91,6 +85,28 @@ impl ActionTree {
         leaves.resize(len, PADDING_LEAF);
         Ok(leaves)
     }
+}
+
+fn next_layer(layer: &[Digest]) -> Vec<Digest> {
+    let mut next = Vec::with_capacity(layer.len() / 2);
+    let mut i = 0;
+    while i + 1 < layer.len() {
+        next.push(hash_two(&layer[i], &layer[i + 1]));
+        i += 2;
+    }
+    next
+}
+
+fn leaf_position(layer: &[Digest], leaf: &Digest) -> Option<usize> {
+    let mut found = None;
+    let mut i = 0;
+    while found.is_none() && i < layer.len() {
+        if layer[i] == *leaf {
+            found = Some(i);
+        }
+        i += 1;
+    }
+    found
 }
 
 impl From<Vec<Digest>> for ActionTree {
