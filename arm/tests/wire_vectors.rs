@@ -4,7 +4,10 @@
 //! `generate_vectors` test on the pre-restructure base (v2.0.0-rc.4,
 //! `acd7f75`), before the core-extraction restructuring, except
 //! `aggregation_instance.bin` and `transaction_aggregated.bin`, which hold
-//! the format with one ordered resource list per action. Deployed systems
+//! the format with one ordered resource list per action. The signature bytes
+//! in `delta_proof.bin`, `delta_enum_proof.bin` and
+//! `transaction_aggregated.bin` are over the signed digest, which holds the
+//! verifying key. Deployed systems
 //! consume these exact bytes — the EVM adapter, for one, reads the 65-byte
 //! delta proof (recovery byte stored Ethereum-style, +27) through
 //! `ecrecover` — so the serialized form of every type here must never

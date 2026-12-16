@@ -166,7 +166,8 @@ impl AggregationInstance {
 
     /// The delta message of the aggregated transaction: the concatenation of
     /// each action's action-tree root (32 bytes each). Verifier engines hash
-    /// this (keccak) before signature recovery.
+    /// it together with the transaction delta in one Keccak-256 hash before
+    /// signature recovery.
     pub fn delta_msg(&self) -> Vec<u8> {
         let mut msg = Vec::with_capacity(self.actions.len() * DIGEST_BYTES);
         for a in &self.actions {
