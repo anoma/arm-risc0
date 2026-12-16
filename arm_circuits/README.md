@@ -14,14 +14,14 @@ This workspace includes circuit crates and their corresponding RISC0 method buil
 ## Prerequisites
 
 - Host Rust 1.89, as pinned in `../rust-toolchain.toml`
-- RISC Zero `cargo-risczero` and `r0vm` 3.1.0
+- RISC Zero `cargo-risczero` and `r0vm` 3.2.0
 - Docker running for reproducible guest builds
 
 The Docker guest builder uses the separate RISC Zero Rust 1.97.0 toolchain.
 
 ## Current release artifacts
 
-`2.0.0` ships these RISC Zero 3.1.0 guest image IDs, built with
+`2.1.0` ships these RISC Zero 3.1.0 guest image IDs, built with
 `risczero/risc0-guest-builder:r0.1.97.0`:
 
 | Constant | Image ID |
