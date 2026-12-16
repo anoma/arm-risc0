@@ -107,107 +107,220 @@ pub fn constrain(witness: &ComplianceWitness) -> Result<ComplianceInstance, ArmE
 
     // The kind_tree_root committed in the instance is derived from the paths:
     // the root of the first non-None path, or PADDING_LEAF if all are None.
-    let mut derived_root: Option<Digest> = None;
-
-    let mut consumed_nullifiers = Vec::with_capacity(n_resources);
-    let mut resources = Vec::with_capacity(n_resources);
-    let mut kinds: Vec<ProjectivePoint> = Vec::with_capacity(n_resources);
-    let mut sums: Vec<Scalar> = Vec::with_capacity(n_resources);
-    // The (logic_ref, label_ref, kind path) each entry of `kinds` resolved
-    // from. Looking a key up is a linear scan, O(N²) in distinct kinds, which
-    // is cheap next to resolving a kind in the circuit.
-    let mut kind_keys = Vec::with_capacity(n_resources);
+    let mut acc = Accumulator {
+        derived_root: None,
+        consumed_nullifiers: Vec::with_capacity(n_resources),
+        resources: Vec::with_capacity(n_resources),
+        kinds: Vec::with_capacity(n_resources),
+        sums: Vec::with_capacity(n_resources),
+        kind_keys: Vec::with_capacity(n_resources),
+    };
 
     // Constrain the resources and accumulate their contributions to the delta:
     // (kind, +quantity) for a consumed resource, (kind, -quantity) for a
     // created one.
-    for (position, (resource_witness, kind_path)) in witness
-        .resource_witnesses
-        .iter()
-        .zip(&witness.kind_paths)
-        .enumerate()
-    {
-        let resource = resource_witness.resource();
-        let resource_commitment = resource.commitment();
-        let resource_instance = match resource_witness {
-            ResourceWitness::Consumed(w) => {
-                let resource_nullifier =
-                    resource.nullifier_from_commitment(&w.nf_key, &resource_commitment)?;
-                let commitment_tree_root = if resource.is_ephemeral {
-                    witness.ephemeral_root
-                } else {
-                    w.cm_merkle_path.root(&resource_commitment)
-                };
-                consumed_nullifiers.push(resource_nullifier);
-                ComplianceResourceInstance::Consumed {
-                    nullifier: resource_nullifier,
-                    logic_ref: resource.logic_ref,
-                    commitment_tree_root,
-                }
-            }
-            ResourceWitness::Created(_) => ComplianceResourceInstance::Created {
-                commitment: resource_commitment,
-                logic_ref: resource.logic_ref,
-            },
-        };
-        // Balance: a consumed resource adds its quantity, a created one subtracts it.
-        let quantity = crate::resource::quantity_scalar(resource);
-        let signed_quantity = if resource_instance.is_consumed() {
-            quantity
-        } else {
-            -quantity
-        };
-        resources.push(resource_instance);
-        // A resource with the key of an earlier one resolves to the same kind
-        // and passes the same root check, so it reuses that kind.
-        let kind_key = (resource.logic_ref, resource.label_ref, kind_path.as_ref());
-        match kind_keys.iter().position(|k| *k == kind_key) {
-            Some(i) => sums[i] += signed_quantity,
-            None => {
-                kinds.push(resolve_kind(
-                    kind_path.as_ref(),
-                    resource,
-                    &mut derived_root,
-                    position,
-                )?);
-                sums.push(signed_quantity);
-                kind_keys.push(kind_key);
-            }
-        }
-    }
+    constrain_resources(witness, 0, &mut acc)?;
 
     // Re-derive each created nonce from its index among the created resources
     // and the consumed nullifiers, and require it to match.
-    let consumed_nullifiers_digest = Resource::hash_nullifiers(&consumed_nullifiers)?;
-    let created_resources = witness.resource_witnesses.iter().filter_map(|r| match r {
-        ResourceWitness::Consumed(_) => None,
-        ResourceWitness::Created(resource) => Some(resource),
-    });
-    for (j, resource) in created_resources.enumerate() {
-        if Resource::derive_nonce(j as u32, consumed_nullifiers_digest) != resource.nonce {
-            return Err(ArmError::InvalidResourceNonce);
-        }
-    }
+    let consumed_nullifiers_digest = Resource::hash_nullifiers(&acc.consumed_nullifiers)?;
+    check_created_nonces(witness, consumed_nullifiers_digest)?;
 
     // Pedersen commit to the per-kind sums; the binding generators are the
     // kind bases themselves, plus the standard generator for `rcv`.
-    let delta = kinds
-        .iter()
-        .zip(sums.iter())
-        .fold(ProjectivePoint::IDENTITY, |acc, (kind, sum)| {
-            acc + *kind * sum
-        })
-        + ProjectivePoint::GENERATOR * rcv_scalar;
+    let delta = delta_sum(&acc.kinds, &acc.sums) + ProjectivePoint::GENERATOR * rcv_scalar;
     let (delta_x, delta_y) = encode_delta(delta)?;
 
-    let kind_tree_root = derived_root.unwrap_or(arm_core::merkle_path::PADDING_LEAF);
+    let kind_tree_root = match acc.derived_root {
+        Some(root) => root,
+        None => arm_core::merkle_path::PADDING_LEAF,
+    };
 
     Ok(ComplianceInstance {
-        resource_instances: resources,
+        resource_instances: acc.resources,
         delta_x,
         delta_y,
         kind_tree_root,
     })
+}
+
+struct Accumulator {
+    derived_root: Option<Digest>,
+    consumed_nullifiers: Vec<Digest>,
+    resources: Vec<ComplianceResourceInstance>,
+    kinds: Vec<ProjectivePoint>,
+    sums: Vec<Scalar>,
+    // The (logic_ref, label_ref, kind path) each entry of `kinds` resolved
+    // from. Looking a key up is a linear scan, O(N²) in distinct kinds, which
+    // is cheap next to resolving a kind in the circuit.
+    kind_keys: Vec<(Digest, Digest, usize)>,
+}
+
+fn find_kind(
+    witness: &ComplianceWitness,
+    kind_keys: &[(Digest, Digest, usize)],
+    resource: &Resource,
+    position: usize,
+) -> Option<usize> {
+    let mut found = None;
+    let mut i = 0;
+    while found.is_none() && i < kind_keys.len() {
+        let (logic_ref, label_ref, key_position) = kind_keys[i];
+        if logic_ref == resource.logic_ref
+            && label_ref == resource.label_ref
+            && witness.kind_paths[key_position] == witness.kind_paths[position]
+        {
+            found = Some(i);
+        }
+        i += 1;
+    }
+    found
+}
+
+fn constrain_resources(
+    witness: &ComplianceWitness,
+    position: usize,
+    acc: &mut Accumulator,
+) -> Result<(), ArmError> {
+    if position < witness.resource_witnesses.len() {
+        constrain_resource(witness, position, acc)?;
+        constrain_resources(witness, position + 1, acc)
+    } else {
+        Ok(())
+    }
+}
+
+fn constrain_resource(
+    witness: &ComplianceWitness,
+    position: usize,
+    acc: &mut Accumulator,
+) -> Result<(), ArmError> {
+    let resource_witness = &witness.resource_witnesses[position];
+    let kind_path = &witness.kind_paths[position];
+    let resource = resource_witness.resource();
+    let resource_commitment = resource.commitment();
+    let resource_instance = match resource_witness {
+        ResourceWitness::Consumed(w) => {
+            let resource_nullifier =
+                resource.nullifier_from_commitment(&w.nf_key, &resource_commitment)?;
+            let commitment_tree_root = consumed_root(
+                witness.ephemeral_root,
+                resource.is_ephemeral,
+                &w.cm_merkle_path,
+                &resource_commitment,
+            );
+            acc.consumed_nullifiers.push(resource_nullifier);
+            ComplianceResourceInstance::Consumed {
+                nullifier: resource_nullifier,
+                logic_ref: resource.logic_ref,
+                commitment_tree_root,
+            }
+        }
+        ResourceWitness::Created(_) => ComplianceResourceInstance::Created {
+            commitment: resource_commitment,
+            logic_ref: resource.logic_ref,
+        },
+    };
+    // Balance: a consumed resource adds its quantity, a created one subtracts it.
+    let signed_quantity = signed_quantity(resource, is_created(resource_witness));
+    acc.resources.push(resource_instance);
+    // A resource with the key of an earlier one resolves to the same kind
+    // and passes the same root check, so it reuses that kind.
+    match find_kind(witness, &acc.kind_keys, resource, position) {
+        Some(i) => acc.sums[i] += signed_quantity,
+        None => {
+            let kind = resolve_kind(
+                kind_path.as_ref(),
+                resource,
+                &mut acc.derived_root,
+                position,
+            )?;
+            acc.kinds.push(kind);
+            acc.sums.push(signed_quantity);
+            acc.kind_keys
+                .push((resource.logic_ref, resource.label_ref, position));
+        }
+    }
+    Ok(())
+}
+
+fn check_created_nonces(
+    witness: &ComplianceWitness,
+    consumed_nullifiers_digest: Digest,
+) -> Result<(), ArmError> {
+    let mut valid = true;
+    let mut j: usize = 0;
+    let mut i = 0;
+    while valid && i < witness.resource_witnesses.len() {
+        if !created_nonce_valid(
+            &witness.resource_witnesses[i],
+            j,
+            consumed_nullifiers_digest,
+        ) {
+            valid = false;
+        }
+        if is_created(&witness.resource_witnesses[i]) {
+            j += 1;
+        }
+        i += 1;
+    }
+    if valid {
+        Ok(())
+    } else {
+        Err(ArmError::InvalidResourceNonce)
+    }
+}
+
+fn consumed_root(
+    ephemeral_root: Digest,
+    is_ephemeral: bool,
+    path: &crate::merkle_path::MerklePath,
+    commitment: &Digest,
+) -> Digest {
+    if is_ephemeral {
+        ephemeral_root
+    } else {
+        path.root(commitment)
+    }
+}
+
+fn signed_quantity(resource: &Resource, created: bool) -> Scalar {
+    let quantity = crate::resource::quantity_scalar(resource);
+    if created {
+        -quantity
+    } else {
+        quantity
+    }
+}
+
+fn is_created(resource_witness: &ResourceWitness) -> bool {
+    match resource_witness {
+        ResourceWitness::Consumed(_) => false,
+        ResourceWitness::Created(_) => true,
+    }
+}
+
+fn created_nonce_valid(
+    resource_witness: &ResourceWitness,
+    j: usize,
+    consumed_nullifiers_digest: Digest,
+) -> bool {
+    match resource_witness {
+        ResourceWitness::Consumed(_) => true,
+        ResourceWitness::Created(resource) => {
+            Resource::derive_nonce(j as u32, consumed_nullifiers_digest) == resource.nonce
+        }
+    }
+}
+
+fn delta_sum(kinds: &[ProjectivePoint], sums: &[Scalar]) -> ProjectivePoint {
+    let mut acc = ProjectivePoint::IDENTITY;
+    let mut i = 0;
+    while i < kinds.len() && i < sums.len() {
+        acc += kinds[i] * sums[i];
+        i += 1;
+    }
+    acc
 }
 
 /// Decodes the 32-byte `rcv` blob into a scalar.
